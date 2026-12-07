@@ -18,6 +18,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install CJK fonts for poster compose/text-swap tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+
       - name: Install numpy + pillow + opencv
         run: |
           python -m pip install --upgrade pip
