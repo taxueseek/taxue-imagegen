@@ -88,7 +88,11 @@ PY scripts/postcheck.py 图.png --track E --expect-cells 9 --text ok
   放大裁片无字形 → 判**无可见水印，直接结项**。别为了清掉 pending 去跑 `pick_wm`：
   四版选优只会对一张干净图各自反解出一份噪声，再让你从噪声里挑更少的那个(坑 37)
 - `R² ≥ 0.50` 且 `|amp| ≥ 2.0`、目检见字形/署名 → 确实有残留，**记 pending**，
-  走 `pick_wm.py` 四版选优或云端 `erase`(平台署名「AI生成 / WORKBUDDY」走 `dewm_imprint.py`，坑 36)
+  走 `pick_wm.py` 四版选优或云端 `erase`(平台署名「AI生成 / WORKBUDDY」走
+  `dewm_imprint.py --mode auto --zoom`，坑 36)
+- **平台署名是判据盲区**：`wm_auto` / `audit_wm` 的模板不含它，单图降级后照样报
+  CLEAN、损伤 0.00，但 4 倍放大能看到浅白鬼影。**别拿这两个数值结项**，用
+  `dewm_imprint.py --zoom` 的裁片目检，单图也适用
 - `R² < 0.50` → 判**纹理/格边误报**，**不拦交付**。让误报逼出返工，正是坑 27 那条教训
   (假 blocker 每张白扣 5–10 积分)
 

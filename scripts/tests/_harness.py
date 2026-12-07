@@ -27,7 +27,7 @@ if SCRIPTS not in sys.path:
 # 29,652 B（1.19 轮 34,228 B，1.20 轮再砍 §3 步4 与 §8 的重复叙述）。
 # 预算不是「刚好等于现状」，而是留余量挡住回涨——真要突破，请连同理由
 # 一起改这里，不要为了通过而调大。
-SURFACE_BUDGETS = {"description": 2000, "skill_md": 36000}
+SURFACE_BUDGETS = {"description": 2000, "skill_md": 16000}
 
 _results = []
 

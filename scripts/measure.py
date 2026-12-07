@@ -418,14 +418,21 @@ def main():
 
     print()
     warn = []
+    info = []
     for idx, row in enumerate(rows, 1):
         # 2026-09-07 修复：原按尾部 26 字符截断，中文文件名被切成不可辨识的残字
         stem = os.path.splitext(row["file"])[0]
         tag = f"#{idx} {stem[:18]}"
+        base = row["base"]
+        # 与 postcheck.py 对齐口径：仅 base >= 240（本该是纯白）时判泛黄前兆；
+        # 180 <= base < 240 属纸底材质色（仅提示）；base < 180 为深色/彩色底，豁免 R-B
         if row["R-B"] >= 3:
-            warn.append(f"⚠️  {tag} 泛黄前兆 R-B={row['R-B']:.1f}（阈值 <3）")
+            if base >= 240:
+                warn.append(f"⚠️  {tag} 泛黄前兆 R-B={row['R-B']:.1f}（base={base:.0f}，先跑 paper_white.py）")
+            elif base >= 180:
+                info.append(f"ℹ️  {tag} 纸底偏暖 R-B={row['R-B']:.1f}（base={base:.0f}<240，属材质色）")
         if args.top:
-            if row["top_R-B"] >= 3:
+            if row["top_R-B"] >= 3 and base >= 240 and row["top_dev"] < 12:
                 warn.append(f"⚠️  {tag} 顶部留白发黄 top_R-B={row['top_R-B']:.1f}")
             # top_noise 只作诊断（2026-09-09）：纸纹/网点使真实海报 std 恒 ≥29，
             # 阈值 6 无区分力。真正判「顶部被画脏」看 lf_std（去织纹低频结构）与 dark%。
@@ -437,11 +444,12 @@ def main():
             if row["top_dev"] >= 12:
                 warn.append(
                     f"⚠️  {tag} 顶部被内容侵入 top_dev={row['top_dev']:.1f}"
-                    f"（顶部均值偏离纸底基准 {row['base']:.0f}，阈值 <12）"
+                    f"（顶部均值偏离纸底基准 {base:.0f}，阈值 <12）"
                 )
         if row["sat"] > 70:
             warn.append(f"⚠️  {tag} 饱和度偏高 sat={row['sat']:.1f}")
-    print("\n".join(warn) if warn else "✅ 全部指标在阈值内")
+    lines_out = warn + info
+    print("\n".join(lines_out) if lines_out else "✅ 全部指标在阈值内")
 
     if args.grid and imgs:
         out, size = build_grid(imgs, args.grid, args.cols, args.tw)

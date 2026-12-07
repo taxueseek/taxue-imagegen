@@ -36,6 +36,7 @@ verdict 三档自动判定（与 SKILL.md §3 评审卡一致）：
 import _log
 import argparse
 import csv
+import json
 import os
 import sys
 from datetime import datetime
@@ -358,6 +359,59 @@ def process(path, args):
     im, row = metrics(path, with_top)
     row["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    auto_fix = getattr(args, "auto_fix", False)
+    json_out = getattr(args, "json_out", False)
+    work_path = path
+    fixed_path = None
+    imprint_zoom = None
+    fixed_steps = []
+    pre_hints = []
+
+    if auto_fix:
+        import numpy as np
+        arr = np.asarray(im)
+        dirty = False
+        clean_dir = os.path.join(os.path.dirname(os.path.abspath(path)), "_clean")
+        stem = os.path.splitext(os.path.basename(path))[0]
+
+        # 1) 平台署名（右下角「AI生成 / WORKBUDDY」）检测与清除（纯留白填充 / 含内容自动回退模型路径）
+        imp_mod = _sibling("dewm_imprint.py")
+        os.makedirs(clean_dir, exist_ok=True)
+        z_candidate = os.path.join(clean_dir, stem + "_imprint_zoom.png")
+        arr_imp, imp_info = imp_mod.clean_imprint_array(arr, zoom_path=z_candidate)
+        if imp_info["status"] in ("filled", "model_cleaned"):
+            arr = arr_imp
+            dirty = True
+            step_tag = "imprint_filled" if imp_info["status"] == "filled" else "imprint_model"
+            fixed_steps.append(step_tag)
+            imprint_zoom = imp_info.get("zoom_path")
+            pre_hints.append(("imprint_removed",
+                              f"已清除右下角平台署名({imp_info['status']}，"
+                              f"亮像素 {imp_info['bright_before']}→{imp_info['bright_after']})"))
+        elif imp_info["status"] == "needs_manual":
+            pre_hints.append(("imprint_manual",
+                              f"右下角疑似含平台署名但自动守卫拒绝（{imp_info.get('reason')}），"
+                              f"请手动目检或云端 erase"))
+
+        # 2) 白底偏暖自动归正（仅类型 A/B 且本该纯白 base>=240、R-B>=3 时触发）
+        if args.track in ("A", "B") and row["base"] >= WHITE_BASE_MIN and row["R-B"] >= PAPER_WARM_RB:
+            pw_mod = _sibling("paper_white.py")
+            try:
+                arr_pw, pw_report = pw_mod.process_array(arr)
+                arr = arr_pw
+                dirty = True
+                fixed_steps.append("paper_white")
+                pre_hints.append(("paper_white_fixed", f"已自动归正纸白：{pw_report}"))
+            except ValueError as e:
+                pre_hints.append(("paper_white_skip", f"纸白自动归正跳过：{e}"))
+
+        if dirty:
+            fixed_path = os.path.join(clean_dir, stem + "_fixed.png")
+            Image.fromarray(arr).save(fixed_path)
+            work_path = fixed_path
+            im, row = metrics(work_path, with_top)
+            row["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     # 类型 E：网格结构量测（格数 / 每格等比例 / 格间净空）。
     # **必须在唯一一次 measure_findings 之前量完**（2026-09-23 修）。
     # 原先是「先无 grid 调一次、再带 grid 调一次、结果相加」：第一次调用的
@@ -366,14 +420,16 @@ def process(path, args):
     # 「网格未解析（未量测）」，runs.csv 里也稳定出现两个 `grid_diag`。
     # 诊断里混进一条必然为假的行，代价是读者开始不信诊断。
     # 传 im：metrics() 已经把这张图解出来了，grid_metrics 不必再解码一次（类型 E 省一次全图解码）
-    grid = _sibling("measure.py").grid_metrics(path, im) if args.track == "E" else None
+    grid = _sibling("measure.py").grid_metrics(work_path, im) if args.track == "E" else None
     blockers, pendings, hints = measure_findings(
         row, args.track, with_top, args.expect_cells, grid)
+    if pre_hints:
+        hints = pre_hints + hints
 
     # 文字带裁片：A 有文字带必导；C 有品牌堆叠字，同样需要目检
     band = None
     if args.track in ("A", "C"):
-        band = export_textband(path, im)
+        band = export_textband(work_path, im)
 
     # 水印：自动识别 → 命中才动手（v1.13 起默认 auto，见 scripts/wm_auto.py）
     # 为什么不再是无脑 --dewm：水印存在与否由宿主与会员状态决定，干净图上动手
@@ -384,9 +440,10 @@ def process(path, args):
     if args.wm != "off":
         wm_auto = vars(_sibling("wm_auto.py"))
         if args.wm == "force":
-            wm = wm_auto["remove_and_verify"](path)
+            wm = wm_auto["remove_and_verify"](work_path)
             if wm["attempted"] and wm["out_path"]:
                 dewm_out = wm["out_path"]
+                fixed_steps.append("wm_removed")
                 a, b = wm["before"], wm["after"]
                 dewm_tag = (f"amp {a['amp']:.2f}→{b['amp']:.2f} "
                             f"R² {a['r2']:.2f}→{b['r2']:.2f}")
@@ -396,17 +453,11 @@ def process(path, args):
                 hints.append(("wm_skipped", f"去水印未执行：{wm['note']}"))
             wm_state = "forced"
         else:
-            d = wm_auto["detect"](path)
+            d = wm_auto["detect"](work_path)
             if d["action"] == "skip":
                 wm_state = "none"
                 hints.append(("wm_none", f"水印：无可见水印（{d['reason']}），未改动画面"))
             elif d["action"] == "manual":
-                # 存疑分流（2026-09-12 实测修正）：
-                #   R² 达标 → 确实存在形状吻合的残留，是真存疑 → 记 pending，
-                #             正确补救是 pick_wm / 云端 erase，不是重生
-                #   R² 不足 → audit_wm 文档写明这多半是高频纹理误报（格边、网点、
-                #             马赛克），**不拦 pass**。让误报逼出返工，正是 top_noise
-                #             那条教训（假 blocker 每张白扣 5-10 积分）
                 if d["r2"] >= wm_auto["AUTO_R2_THR"]:
                     wm_state = "manual"
                     hints.append(("wm_manual",
@@ -418,9 +469,10 @@ def process(path, args):
                                    f"水印区有非水印形状的残差（amp={d['amp']:.2f} "
                                    f"R²={d['r2']:.2f}）：判为纹理/格边误报，不拦交付"))
             else:
-                wm = wm_auto["remove_and_verify"](path)
+                wm = wm_auto["remove_and_verify"](work_path)
                 if wm["out_path"]:
                     dewm_out = wm["out_path"]
+                    fixed_steps.append("wm_removed")
                     a, b = wm["before"], wm["after"]
                     dewm_tag = (f"amp {a['amp']:.2f}→{b['amp']:.2f} "
                                 f"R² {a['r2']:.2f}→{b['r2']:.2f}")
@@ -451,9 +503,40 @@ def process(path, args):
         verdict = "pass"
     reason = ",".join(c for c, _ in blockers) or ",".join(c for c, _ in pendings)
     hint = ",".join(c for c, _ in hints)
+    # 生产台账防污染：写入默认生产 runs.csv 且未传 --note 时视为临时验图，不污染生产台账
+    skip_prod_log = bool(args.no_log or (args.log_path is None and not (args.note or "").strip()))
     append_log(row, args.track, text, verdict, args.note or "", reason, hint,
-               no_log=args.no_log, log_path=args.log_path)
+               no_log=skip_prod_log, log_path=args.log_path)
     saved = archive_prompt(args.prompt, args.note, args.archive_dir, no_log=args.no_log)
+
+    final_out = dewm_out or fixed_path or path
+    if json_out:
+        payload = {
+            "file": row["file"],
+            "verdict": verdict,
+            "text": text,
+            "out_path": final_out,
+            "fixed_steps": fixed_steps,
+            "textband": band,
+            "metrics": {
+                "base": round(float(row["base"]), 1),
+                "white_pct": round(float(row["white%"]), 1),
+                "paper_pct": round(float(row["paper%"]), 1),
+                "R_B": round(float(row["R-B"]), 2),
+                "sat": round(float(row["sat"]), 1),
+            },
+            "blockers": [c for c, _ in blockers],
+            "pendings": [c for c, _ in pendings],
+            "hints": [c for c, _ in hints],
+            "logged": not skip_prod_log,
+        }
+        if imprint_zoom:
+            payload["imprint_zoom"] = imprint_zoom
+        if saved:
+            payload["prompt_archive"] = os.path.relpath(saved, os.path.dirname(HERE))
+        print(json.dumps(payload, ensure_ascii=False))
+        return verdict
+
     if saved:
         print(f"note    提示词已存档: {os.path.relpath(saved, os.path.dirname(HERE))}")
 
@@ -472,6 +555,8 @@ def process(path, args):
         print(f"  网格: {grid['rows']}行×{grid['cols']}列 = {grid['cells']}格  "
               f"格间净空={grid['gap_px']}px  "
               f"格尺寸一致性={grid.get('cell_uniform')}")
+    if fixed_path:
+        print(f"  自动修复: {fixed_path}  steps={','.join(fixed_steps)}")
     if dewm_out:
         print(f"  去水印: {dewm_out}  {dewm_tag}")
     for code, msg in hints:
@@ -482,8 +567,8 @@ def process(path, args):
         print(f"  ⏳ [{code}] {msg}")
     # --no-log 时不能说「→ runs.csv」（2026-09-23 修）：文案声称落盘、实际没落，
     # 是那种「看起来有、其实没有」的记账，比不写更坏。
-    print(f"  verdict={verdict} text={text} → "
-          f"{'runs.csv' if not args.no_log else '（--no-log，未落盘）'}")
+    log_dest = "runs.csv" if not skip_prod_log else ("（--no-log，未落盘）" if args.no_log else "（无 --note，临时验图未落盘）")
+    print(f"  verdict={verdict} text={text} → {log_dest}")
     return verdict
 
 
@@ -542,6 +627,10 @@ def main():
                          "（取自 --note），下次盘点 ls 一下就能列出所有验证过的风格")
     ap.add_argument("--archive-dir", default=None,
                     help="覆盖提示词存档位置（默认 scripts/_prompts_archive；测试用临时目录）")
+    ap.add_argument("--auto-fix", action="store_true",
+                    help="单进程内存管道：自动清除纯留白平台署名 + 白底偏暖归正（输出 _clean/*_fixed.png，原图不动）")
+    ap.add_argument("--json", dest="json_out", action="store_true",
+                    help="输出紧凑单行 JSON 摘要，省去冗长文本占用上下文 Token")
     args = ap.parse_args()
     if args.dewm:
         args.wm = "force"   # 旧参数语义保留，避免既有文档/脚本失效
@@ -571,7 +660,7 @@ def main():
             print(f"  ⚠️ [tool_error] {os.path.basename(p)}：{msg}", file=sys.stderr)
 
     code, message = exit_policy(verdicts, tool_errors, skipped)
-    if message:
+    if message and not args.json_out:
         print("\n" + message)
     sys.exit(code)
 

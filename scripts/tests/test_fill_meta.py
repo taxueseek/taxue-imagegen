@@ -43,6 +43,65 @@ def test_fill_meta_track_c():
           f"缺槽未报错 rc={r3.returncode}")
 
 
+# ── 类型 A 中文主标题轨（--cn，2026-09-24 新增）────────────────────
+def test_fill_meta_track_a_cn():
+    """汉字主标题必须能走脚本出稿，不能逼人手写出图提示词。
+
+    2026-09-23 实测：类型 A 主模板的【三组文案】把「英文主标题」写成必填槽
+    （{N} 个词 / 逐字母声明都是为拉丁字母设计的），汉字主标题**填不进去**，
+    只能手写——一手写就绕过顶部留白、三级字高比例、单一文字带、网点禁区四条硬底线。
+    实测后果是画面不和谐（paper% 58.5 / sat 32.1 / base 176，顶部被网点画满 dark% 29.1）。
+    故固化为第二条机械轨（poster-v5.md §一·戊）。
+
+    判据：
+      ① --cn --list 列出中文主标题槽；
+      ② 填齐能组装成功、无残留槽位、三组文案逐字声明都在；
+      ③ 缺槽报错；
+      ④ 巨字非纯汉字要拦（汉字巨字没有「逐字母声明」可补救，笔画一多必崩成伪字）；
+      ⑤ --cn 只能用于类型 A。
+    """
+    fm = os.path.join(HERE, "fill_meta.py")
+    r = subprocess.run([sys.executable, fm, "A", "--cn", "--list"],
+                       capture_output=True, text=True)
+    check("fill_meta A --cn --list 可用", r.returncode == 0 and "中文主标题" in r.stdout,
+          f"rc={r.returncode} {r.stdout[:80]}")
+
+    sets = ["--set", "视觉风格=民国铅印旧宋体", "--set", "内容主题=旗袍",
+            "--set", "表达意图=花别上去了", "--set", "主体形象=一位着旗袍的少女半身像",
+            "--set", "风格三特点=衬线决定领口曲线；内白决定鬓花负形；版心栏线决定分区",
+            "--set", "中文主标题=花", "--set", "中文短句=旗袍", "--set", "微型句=少女"]
+    r2 = subprocess.run([sys.executable, fm, "A", "--cn"] + sets,
+                        capture_output=True, text=True)
+    check("fill_meta A --cn 组装成功", r2.returncode == 0,
+          f"rc={r2.returncode} {r2.stderr[:160]}")
+    out = r2.stdout
+    check("fill_meta A --cn 无残留 {} 槽位", "{" not in out, "仍有未填槽位")
+    # 逐字声明：中文轨锁字序靠「依次为…」的顿号串（坑 12①）
+    check("fill_meta A --cn 三组文案都逐字声明",
+          "旗、袍" in out and "少、女" in out and "依次为花" in out,
+          "逐字声明缺失")
+    check("fill_meta A --cn 保留唯一性声明（坑 14A）", "只出现一次" in out,
+          "主标题穿插缺唯一性声明")
+    check("fill_meta A --cn 保留顶部留白硬底线", "连续留白" in out, "顶部留白条款丢失")
+
+    # 缺槽必须报错
+    r3 = subprocess.run([sys.executable, fm, "A", "--cn", "--set", "中文主标题=花"],
+                        capture_output=True, text=True)
+    check("fill_meta A --cn 缺槽报错", r3.returncode == 2, f"缺槽未报错 rc={r3.returncode}")
+
+    # 巨字非汉字要拦
+    r4 = subprocess.run([sys.executable, fm, "A", "--cn"] + sets[:-3]
+                        + ["--set", "中文主标题=FLOWER", "--set", "中文短句=旗袍",
+                           "--set", "微型句=少女"], capture_output=True, text=True)
+    check("fill_meta A --cn 巨字非汉字被拦", r4.returncode == 2,
+          f"英文主标题未拦 rc={r4.returncode}")
+
+    # --cn 只能用于 A
+    r5 = subprocess.run([sys.executable, fm, "B", "--cn", "--theme", "猫"],
+                        capture_output=True, text=True)
+    check("fill_meta --cn 限类型 A", r5.returncode == 2, f"rc={r5.returncode}")
+
+
 # ── 一类 bug：do_track_* 漏接内嵌 preflight ──────────────────────
 def test_all_tracks_run_embedded_preflight():
     """文档承诺「A/B/C/E 组装完都自动过 preflight」，代码必须真的接线。
@@ -140,4 +199,68 @@ def test_b_theme_texts_are_actually_prompts():
           "英文量不足 200 字符：" + "、".join(bad_lang))
 
 
-TESTS = [test_fill_meta_track_c, test_b_theme_texts_are_actually_prompts, test_all_tracks_run_embedded_preflight]
+def test_fill_meta_track_a_compiler_and_budget():
+    """类型 A 编译器（v5.5）：剥离元散文后默认 ≤430 中文字（不触发坑 16），并覆盖变体与简繁轨。"""
+    fm = os.path.join(HERE, "fill_meta.py")
+    base_a = ["--set", "视觉风格=包豪斯", "--set", "内容主题=通勤",
+              "--set", "表达意图=早高峰站台静止等待",
+              "--set", "主体形象=巨大混凝土圆拱与红伞人影",
+              "--set", "英文主标题=TRANSIT", "--set", "中文短句=所有人都在等",
+              "--set", "英文短句=waiting for arrival"]
+    r_a = subprocess.run([sys.executable, fm, "A"] + base_a, capture_output=True, text=True)
+    cn_len_a = len(re.findall(r"[\u4e00-\u9fff]", r_a.stdout))
+    check("类型 A 默认组装通过 preflight 且中文字数 ≤ 430",
+          r_a.returncode == 0 and cn_len_a <= 430 and "坑16" not in r_a.stderr,
+          f"rc={r_a.returncode} cn={cn_len_a} stderr={r_a.stderr[:120]}")
+
+    r_manpu = subprocess.run([sys.executable, fm, "A", "--manpu"] + base_a,
+                             capture_output=True, text=True)
+    check("类型 A --manpu 满铺切换正常", r_manpu.returncode == 0 and "满铺型" in r_manpu.stdout,
+          f"rc={r_manpu.returncode} {r_manpu.stderr[:120]}")
+
+    # 中文轨：≤430 字、--manpu、简体预警与 --script simp
+    base_cn = ["--set", "视觉风格=民国铅印旧宋体", "--set", "内容主题=夜读",
+               "--set", "表达意图=灯光落下", "--set", "主体形象=极简台灯剪影",
+               "--set", "风格三特点=线框、留白、垂直排布",
+               "--set", "中文主标题=夜讀", "--set", "中文短句=燈下獨坐", "--set", "微型句=靜夜"]
+    r_cn = subprocess.run([sys.executable, fm, "A", "--cn"] + base_cn,
+                          capture_output=True, text=True)
+    cn_len_cn = len(re.findall(r"[\u4e00-\u9fff]", r_cn.stdout))
+    check("类型 A --cn 默认组装中文字数 ≤ 430（零坑 16 告警）",
+          r_cn.returncode == 0 and cn_len_cn <= 430 and "坑16" not in r_cn.stderr,
+          f"rc={r_cn.returncode} cn={cn_len_cn} stderr={r_cn.stderr[:120]}")
+
+    r_cn_manpu = subprocess.run([sys.executable, fm, "A", "--cn", "--manpu"] + base_cn,
+                                capture_output=True, text=True)
+    check("类型 A --cn --manpu 满铺切换正常",
+          r_cn_manpu.returncode == 0 and "满铺型" in r_cn_manpu.stdout,
+          f"rc={r_cn_manpu.returncode} {r_cn_manpu.stderr[:120]}")
+
+    simp_sets = base_cn[:-6] + ["--set", "中文主标题=夜读", "--set", "中文短句=灯下独坐", "--set", "微型句=静夜"]
+    r_simp_warn = subprocess.run([sys.executable, fm, "A", "--cn"] + simp_sets,
+                                 capture_output=True, text=True)
+    check("--cn 繁体轨传入简体字时发出简繁提醒",
+          "简体汉字" in r_simp_warn.stderr, f"stderr={r_simp_warn.stderr[:120]}")
+
+    r_simp_ok = subprocess.run([sys.executable, fm, "A", "--cn", "--script", "simp"] + simp_sets,
+                               capture_output=True, text=True)
+    check("--cn --script simp 切换简体声明",
+          r_simp_ok.returncode == 0 and "简体汉字" in r_simp_ok.stdout,
+          f"rc={r_simp_ok.returncode}")
+
+    # 变体与 --canvas-only
+    for extra, label in (
+        (["--variant", "interleave"] + base_a, "interleave"),
+        (["--variant", "wide"] + base_a[:-4] + base_a[-2:], "wide"),
+        (["--variant", "rules"] + base_a + ["--set", "主规则=网格", "--set", "辅助规则=四条弧线"], "rules"),
+        (["--canvas-only"] + base_a[:8], "canvas-only"),
+    ):
+        rv = subprocess.run([sys.executable, fm, "A"] + extra, capture_output=True, text=True)
+        check(f"类型 A {label} 组装通过且无残留槽位",
+              rv.returncode == 0 and "{" not in rv.stdout,
+              f"rc={rv.returncode} {rv.stderr[:120]}")
+
+
+TESTS = [test_fill_meta_track_c, test_fill_meta_track_a_cn,
+         test_fill_meta_track_a_compiler_and_budget,
+         test_b_theme_texts_are_actually_prompts, test_all_tracks_run_embedded_preflight]

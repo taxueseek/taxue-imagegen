@@ -30,14 +30,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "tests"))
 
 import _harness  # noqa: E402
+import test_compose_poster  # noqa: E402
 import test_dewm  # noqa: E402
 import test_docs_gates  # noqa: E402
 import test_fill_meta  # noqa: E402
+import test_imprint_fill  # noqa: E402
 import test_postcheck  # noqa: E402
 import test_preflight  # noqa: E402
+import test_swap_text  # noqa: E402
 
-# 运行顺序 = 被测链路：出稿 → 验收 → 去水印 → 文档门禁
-MODULES = (test_preflight, test_fill_meta, test_postcheck, test_dewm, test_docs_gates)
+# 运行顺序 = 被测链路：出稿 → 验收 → 去水印(含平台署名) → 后期排版/换文案 → 文档门禁
+MODULES = (test_preflight, test_fill_meta, test_postcheck, test_dewm,
+           test_imprint_fill, test_swap_text, test_compose_poster, test_docs_gates)
 
 
 def main():

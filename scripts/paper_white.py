@@ -63,9 +63,19 @@ def smoothstep(lo, hi, x):
     return t * t * (3 - 2 * t)
 
 
-def process(path, out_dir=None, target=TARGET, flatten=FLATTEN, radius=BLUR_RADIUS,
-            dry=False):
-    im = np.asarray(Image.open(path).convert("RGB")).astype(np.float64)
+def _parse_hex(hx):
+    s = hx.strip().lstrip("#")
+    if len(s) != 6 or any(c not in "0123456789abcdefABCDEF" for c in s):
+        raise SystemExit(f"无效 --hex 色值：{hx!r}（需要 6 位十六进制，如 F4F1EA）")
+    return np.array([int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)], dtype=np.float64)
+
+
+def process_array(arr, target=TARGET, flatten=FLATTEN, radius=BLUR_RADIUS, target_hex=None):
+    """内存级纸白归正 + 背景去斑（供 process() 与 postcheck --auto-fix 复用）。
+
+    返回 (out_uint8_arr, report_str)；纸白像素不足时抛出 ValueError。
+    """
+    im = np.asarray(arr).astype(np.float64)
     mx = im.max(axis=2)
     mn = im.min(axis=2)
     # 纸白度：够亮 + 够不饱和
@@ -83,9 +93,10 @@ def process(path, out_dir=None, target=TARGET, flatten=FLATTEN, radius=BLUR_RADI
 
     mask = paperness > 0.75
     if mask.sum() < 1000:
-        raise SystemExit("纸白像素太少（<1000），不是白底海报，拒绝处理")
+        raise ValueError("纸白像素太少（<1000），不是白底海报，拒绝处理")
     means = np.array([out[..., c][mask].mean() for c in range(3)])
-    gains = target / means
+    target_vec = _parse_hex(target_hex) if target_hex else np.array([target, target, target])
+    gains = target_vec / means
     gains = np.clip(gains, 0.90, 1.15)
     out = out * (1.0 + (gains - 1.0) * w_gain[..., None])
     out = np.clip(np.rint(out), 0, 255).astype(np.uint8)
@@ -98,6 +109,19 @@ def process(path, out_dir=None, target=TARGET, flatten=FLATTEN, radius=BLUR_RADI
               f"亮度 {before.mean():.1f} → {after.mean():.1f}；"
               f"纸白 std {b_std:.2f} → {a_std:.2f}；通道增益 "
               + "/".join(f"{g:.4f}" for g in gains))
+    if not target_hex and before.mean() < 235 and (before[0] - before[2]) >= 4:
+        report += "（提示：原纸基偏暖且亮度<235，若为设计纸色请加 --hex F4F1EA 仅去斑不漂白）"
+    return out, report
+
+
+def process(path, out_dir=None, target=TARGET, flatten=FLATTEN, radius=BLUR_RADIUS,
+            dry=False, target_hex=None):
+    arr = np.asarray(Image.open(path).convert("RGB"))
+    try:
+        out, report = process_array(arr, target=target, flatten=flatten,
+                                    radius=radius, target_hex=target_hex)
+    except ValueError as e:
+        raise SystemExit(str(e))
 
     if dry:
         return report, None
@@ -115,12 +139,15 @@ def main():
     ap.add_argument("image")
     ap.add_argument("--out-dir", default=None, help="默认落同目录 _clean/")
     ap.add_argument("--target", type=float, default=TARGET)
+    ap.add_argument("--hex", dest="target_hex", default=None,
+                    help="保留指定纸底色（如 F4F1EA），只做均匀去斑与色点校准而不漂白")
     ap.add_argument("--flatten", type=float, default=FLATTEN)
     ap.add_argument("--radius", type=int, default=BLUR_RADIUS)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     try:
-        report, dst = process(a.image, a.out_dir, a.target, a.flatten, a.radius, a.dry_run)
+        report, dst = process(a.image, a.out_dir, a.target, a.flatten, a.radius,
+                              a.dry_run, a.target_hex)
     except SystemExit as e:
         print(str(e), file=sys.stderr)
         raise SystemExit(2)

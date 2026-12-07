@@ -805,6 +805,142 @@ def test_metrics_vectorized_equivalent():
               f"top_white%={row['top_white%']} 参照={ref['top_white%']}")
 
 
+def test_measure_and_paper_white_warm_guard():
+    """measure.py 深底/纸底口径与 postcheck 对齐；paper_white --hex 保留指定暖纸底色。"""
+    import tempfile
+    from PIL import Image, ImageDraw
+    pw = load("paper_white")
+    ms_py = os.path.join(HERE, "measure.py")
+
+    with tempfile.TemporaryDirectory() as d:
+        # 1. 深蓝底 + 少量米黄文字（base=20, R-B>3）：measure 不得误报「泛黄前兆」
+        dark_p = os.path.join(d, "dark_poster.png")
+        im = Image.new("RGB", (400, 600), (16, 26, 62))
+        ImageDraw.Draw(im).rectangle([120, 260, 280, 320], fill=(242, 236, 210))
+        im.save(dark_p)
+        r = subprocess.run([sys.executable, ms_py, dark_p], capture_output=True, text=True)
+        check("measure 对深色底海报不误报泛黄前兆",
+              r.returncode == 0 and "泛黄前兆" not in r.stdout,
+              f"误报：{r.stdout[-160:]}")
+
+        # 2. #F4F1EA 指定暖纸底 + paper_white --hex F4F1EA：保留 R-B≈+10 而非漂白到 0
+        warm_p = os.path.join(d, "warm_paper.png")
+        wim = Image.new("RGB", (400, 400), (244, 241, 234))
+        ImageDraw.Draw(wim).rectangle([140, 140, 220, 220], fill=(20, 20, 20))
+        wim.save(warm_p)
+        rep, dst = pw.process(warm_p, out_dir=d, dry=False, target_hex="F4F1EA")
+        out_im = Image.open(dst).convert("RGB")
+        px = out_im.getpixel((10, 10))
+        check("paper_white --hex F4F1EA 保留暖纸色相（R-B ≥ 7）",
+              (px[0] - px[2]) >= 7, f"处理后边缘像素={px} report={rep}")
+
+
+def test_fill_meta_json_and_self_healing_error():
+    """方案二：fill_meta 支持 --json 一步入参，且缺必填槽位时自愈输出全部槽位与示例。"""
+    import json
+    spec = json.dumps({
+        "视觉风格": "瑞士国际主义印刷",
+        "内容主题": "AI 工程化工作流",
+        "表达意图": "清晰与秩序",
+        "主体形象": "极简几何模块",
+        "英文主标题": "MINIMAX M4",
+        "中文短句": "确定性流水线",
+        "英文短句": "STEP 5 DETERMINISTIC PIPELINE",
+    }, ensure_ascii=False)
+    r_ok = subprocess.run(
+        [sys.executable, os.path.join(HERE, "fill_meta.py"), "A", "--json", spec],
+        capture_output=True, text=True, timeout=15,
+    )
+    check("fill_meta --json 放行型号数字（MINIMAX M4 / STEP 5）并通过预检（rc=0）",
+          r_ok.returncode == 0 and "MINIMAX M4" in r_ok.stdout,
+          f"rc={r_ok.returncode} err={r_ok.stderr[:120]}")
+
+    spec_bad_num = json.dumps({
+        "视觉风格": "瑞士国际主义印刷",
+        "内容主题": "AI 工程化工作流",
+        "表达意图": "清晰与秩序",
+        "主体形象": "极简几何模块",
+        "英文主标题": "FLOW 25%",
+        "中文短句": "确定性流水线",
+        "英文短句": "PIPELINE",
+    }, ensure_ascii=False)
+    r_bad_num = subprocess.run(
+        [sys.executable, os.path.join(HERE, "fill_meta.py"), "A", "--json", spec_bad_num],
+        capture_output=True, text=True, timeout=15,
+    )
+    check("fill_meta 仍拦截权重/比例元信息标注（25%，rc=2）",
+          r_bad_num.returncode == 2 and "坑 8" in r_bad_num.stderr,
+          f"rc={r_bad_num.returncode} err={r_bad_num.stderr[:120]}")
+
+    r_miss = subprocess.run(
+        [sys.executable, os.path.join(HERE, "fill_meta.py"), "A", "--set", "视觉风格=极简"],
+        capture_output=True, text=True, timeout=15,
+    )
+    check("fill_meta 缺槽自愈报错含全部槽位与示例（rc=2）",
+          r_miss.returncode == 2 and "全部槽位：" in r_miss.stderr and "示例：" in r_miss.stderr,
+          f"rc={r_miss.returncode} err={r_miss.stderr[:160]}")
+
+
+def test_postcheck_auto_fix_and_json():
+    """方案二：postcheck --auto-fix --json 单进程内存级清除平台署名 + 白底偏暖归正并输出纯 JSON。"""
+    import json
+    import numpy as np
+    from PIL import Image, ImageDraw
+    with tempfile.TemporaryDirectory() as d:
+        # 构造 400x600 白底偏暖（R=253,G=248,B=242 → base=242≥240, R-B=+11）+ 右下角亮字平台署名
+        p = os.path.join(d, "warm_imprint.png")
+        arr = np.full((600, 400, 3), [253, 248, 242], dtype=np.uint8)
+        # 中央深色主体
+        arr[200:340, 120:280] = [30, 35, 45]
+        # 右下角 ROI (x>=328, y>=510) 模拟亮白平台署名（>60 个亮像素，纯留白背景）
+        arr[540:555, 340:390] = [255, 255, 255]
+        Image.fromarray(arr).save(p)
+        orig_bytes = open(p, "rb").read()
+
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, "postcheck.py"), p,
+             "--track", "A", "--text", "ok", "--wm", "off",
+             "--auto-fix", "--json", "--no-log"],
+            capture_output=True, text=True, timeout=30,
+        )
+        check("postcheck --auto-fix --json 修复偏暖与署名后直接 pass（rc=0）",
+              r.returncode == 0, f"rc={r.returncode} out={r.stdout[:200]} err={r.stderr[:200]}")
+        data = json.loads(r.stdout.strip())
+        check("--json 输出含 verdict=pass 与两项 fixed_steps",
+              data.get("verdict") == "pass"
+              and "imprint_filled" in data.get("fixed_steps", [])
+              and "paper_white" in data.get("fixed_steps", []),
+              f"data={data}")
+        check("修复后 R-B 归正至 < 3.0 且原图字节零改动",
+              data["metrics"]["R_B"] < 3.0
+              and os.path.exists(data["out_path"])
+              and data["out_path"] != p
+              and os.path.exists(data.get("imprint_zoom", ""))
+              and open(p, "rb").read() == orig_bytes,
+              f"R_B={data['metrics']['R_B']} out={data.get('out_path')} zoom={data.get('imprint_zoom')}")
+
+        # 深色含内容右下角 + 亮字署名：自动回退单图模型路径并导出 4x 裁片
+        p_dark = os.path.join(d, "dark_imprint.png")
+        darr = np.full((600, 400, 3), [32, 36, 44], dtype=np.uint8)
+        darr[540:552, 342:392] = [210, 212, 215]
+        # 右下角混入一点更暗的色块触发 is_plain_bg=False，迫使其走单图模型回退路径
+        darr[515:535, 330:355] = [5, 5, 8]
+        Image.fromarray(darr).save(p_dark)
+        r_dark = subprocess.run(
+            [sys.executable, os.path.join(HERE, "postcheck.py"), p_dark,
+             "--track", "A", "--text", "ok", "--wm", "off",
+             "--auto-fix", "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        d_dark = json.loads(r_dark.stdout.strip())
+        check("非纯白右下角自动回退模型路径清除署名且未传 --note 不写生产台账",
+              r_dark.returncode == 0
+              and "imprint_model" in d_dark.get("fixed_steps", [])
+              and os.path.exists(d_dark.get("imprint_zoom", ""))
+              and d_dark.get("logged") is False,
+              f"rc={r_dark.returncode} data={d_dark}")
+
+
 TESTS = [test_prompt_archive, test_postcheck_verdict,
          test_cli_help,
          test_top_noise_not_blocker,
@@ -817,4 +953,7 @@ TESTS = [test_prompt_archive, test_postcheck_verdict,
          test_exit_policy_precedence,
          test_box_mean_window_is_centered,
          test_grid_metrics_refuses_unreliable_parse,
-         test_metrics_vectorized_equivalent]
+         test_metrics_vectorized_equivalent,
+         test_measure_and_paper_white_warm_guard,
+         test_fill_meta_json_and_self_healing_error,
+         test_postcheck_auto_fix_and_json]
